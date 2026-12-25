@@ -129,7 +129,8 @@ y la web son públicos, `fetch_strava_activities.ps1` recorta las rutas **antes*
   más actividades (casa, trabajo...), se oculta en todas las rutas.
 - El hueco es un cuadrado de 1 km alineado a una rejilla fija, no centrado en el punto real,
   para que su centro no lo delate. Queda siempre oculto un mínimo de 250 m alrededor.
-- Omite las actividades marcadas como "solo para ti" en Strava (`-IncludePrivateRoutes` las incluye).
+- Omite las actividades marcadas como "solo para ti" en Strava salvo que se use
+  `-IncludePrivateRoutes`. El workflow de GitHub Actions sí lo usa: publica también esas rutas, recortadas.
 
 `-PrivacyMeters` cambia el tamaño de la rejilla (500 por defecto; 0 desactiva el recorte).
 Lo que se suba a git queda en el historial, así que conviene decidirlo antes de publicar.

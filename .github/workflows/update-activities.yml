@@ -31,7 +31,8 @@ jobs:
             -ClientId $env:STRAVA_CLIENT_ID `
             -ClientSecret $env:STRAVA_CLIENT_SECRET `
             -RefreshToken $env:STRAVA_REFRESH_TOKEN `
-            -UpdateDashboards
+            -UpdateDashboards `
+            -IncludePrivateRoutes
 
       - name: Actualizar parciales por km de las carreras recientes
         shell: pwsh
