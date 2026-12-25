@@ -18,9 +18,14 @@ con los datos obtenidos directamente de la [API de Strava](https://developers.st
   comparar a qué frecuencia cardiaca corrías a 5:45/km en 2025 frente a ahora) y una
   **comparativa year to date**: eliges los años y el deporte, y compara actividades,
   km, ritmo medio, FC media y FC máxima del 1 de enero hasta la fecha de hoy en cada
-  año, con el % de evolución respecto al año anterior seleccionado.
+  año, con el % de evolución respecto al año anterior seleccionado. Incluye también un
+  **mapa de calor de rutas**: todas las rutas superpuestas sobre un mapa oscuro, donde los
+  caminos más repetidos brillan más (responde a los filtros de deporte y año).
 - **`activities.json`** — snapshot de las actividades tal y como las devuelve la API de
   Strava, ya mapeadas al esquema compacto que usan los dashboards (ver más abajo).
+- **`routes.json`** — trazado simplificado (`summary_polyline`) de cada actividad con GPS,
+  `{id: [polilínea codificada, ...]}`, ya recortado por privacidad (ver más abajo).
+- **`vendor/leaflet/`** — copia local de [Leaflet](https://leafletjs.com/) 1.9.4 para el mapa.
 - **`splits.json`** — parciales por km (ritmo, FC media, zona) de las carreras recientes,
   calculados a partir de los streams de Strava. Solo cubre un subconjunto acotado de
   actividades (ver más abajo por qué).
@@ -34,7 +39,9 @@ Ambos HTML son **autocontenidos**: los datos van embebidos en base64 dentro de u
 `<script type="text/plain">`, así que se pueden abrir directamente en un navegador o
 publicarse tal cual (por ejemplo como Artifact de Claude), sin depender de
 `activities.json`/`splits.json` en tiempo de ejecución. Esos `.json` se guardan aparte
-solo como snapshot legible de "lo que trajo la API".
+solo como snapshot legible de "lo que trajo la API". La excepción es el mapa de calor, que
+necesita `vendor/leaflet/` y descarga el fondo de mapa de OpenStreetMap; sin conexión
+las rutas se siguen viendo, sobre fondo negro.
 
 ## Esquema de `activities.json`
 
@@ -86,7 +93,7 @@ Necesitas una app registrada en <https://www.strava.com/settings/api> (campo
 ./fetch_strava_activities.ps1 -ClientId TU_CLIENT_ID -ClientSecret TU_CLIENT_SECRET -RefreshToken TU_REFRESH_TOKEN -UpdateDashboards
 ```
 
-Esto reescribe `activities.json` y actualiza los datos embebidos en ambos HTML.
+Esto reescribe `activities.json` y `routes.json`, y actualiza los datos embebidos en ambos HTML.
 
 ## Parciales por km y zonas de FC
 
@@ -112,6 +119,20 @@ Para recalcularlo (o ampliar cuántas carreras cubre):
 
 `-Count` controla cuántas carreras recientes procesa; `-MaxHr` cambia la FC de
 referencia para las zonas (por defecto 192, la máxima histórica registrada).
+
+## Mapa de calor y privacidad
+
+Las rutas vienen en el propio listado de actividades, sin llamadas extra. Como el repositorio
+y la web son públicos, `fetch_strava_activities.ps1` recorta las rutas **antes** de escribirlas:
+
+- Oculta la zona de salida y llegada de cada actividad. Si una zona es salida o llegada de 3 o
+  más actividades (casa, trabajo...), se oculta en todas las rutas.
+- El hueco es un cuadrado de 1 km alineado a una rejilla fija, no centrado en el punto real,
+  para que su centro no lo delate. Queda siempre oculto un mínimo de 250 m alrededor.
+- Omite las actividades marcadas como "solo para ti" en Strava (`-IncludePrivateRoutes` las incluye).
+
+`-PrivacyMeters` cambia el tamaño de la rejilla (500 por defecto; 0 desactiva el recorte).
+Lo que se suba a git queda en el historial, así que conviene decidirlo antes de publicar.
 
 ## Seguridad
 

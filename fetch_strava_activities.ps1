@@ -8,8 +8,10 @@
     1. Intercambia un refresh token (o un código de autorización la primera vez) por un access token.
     2. Pagina GET /athlete/activities hasta traer todas las actividades.
     3. Mapea los campos de Strava a un esquema compacto (id,d,n,t,es,dm,vm,va,eg,ha,hm,cd,wt).
-    4. Escribe activities.json y, si se pide, sustituye el bloque de datos embebido
-       en los dos HTML del dashboard.
+    4. Extrae las rutas (summary_polyline) para el mapa de calor, quitando los tramos
+       cercanos a los puntos de salida/llegada.
+    5. Escribe activities.json y routes.json y, si se pide, sustituye los bloques de datos
+       embebidos en los HTML del dashboard.
 
   Requiere una app registrada en https://www.strava.com/settings/api
   (Authorization Callback Domain = "localhost").
@@ -32,6 +34,15 @@
   Si se indica, además de escribir activities.json, sustituye los datos embebidos
   en index.html y graficos.html (deben estar en la misma carpeta).
 
+.PARAMETER PrivacyMeters
+  Tamaño (m) de la rejilla con la que se ocultan salidas y llegadas en el mapa de calor.
+  Cada una borra un cuadrado de 2x2 celdas, de modo que siempre queda oculto al menos
+  PrivacyMeters/2 a su alrededor. Por defecto 500. Con 0 se publica la ruta completa.
+
+.PARAMETER IncludePrivateRoutes
+  Incluye también en el mapa de calor las rutas de actividades visibles "solo para ti"
+  en Strava. Por defecto se omiten.
+
 .EXAMPLE
   # Primera vez (con el código de la URL de autorización):
   ./fetch_strava_activities.ps1 -ClientId 12345 -ClientSecret xxxx -AuthCode abc123 -UpdateDashboards
@@ -47,7 +58,9 @@ param(
   [string]$RefreshToken,
   [string]$AuthCode,
   [string]$RedirectUri = "http://localhost",
-  [switch]$UpdateDashboards
+  [switch]$UpdateDashboards,
+  [ValidateRange(0,5000)][int]$PrivacyMeters = 500,
+  [switch]$IncludePrivateRoutes
 )
 
 $ErrorActionPreference = "Stop"
@@ -145,18 +158,111 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($outPath, $json, $utf8NoBom)
 Write-Host "Escrito $outPath ($($mapped.Count) actividades)"
 
-# --- 4. (Opcional) actualizar los HTML del dashboard ---
+# --- 4. Rutas para el mapa de calor (summary_polyline, ya incluida en el listado) ---
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+# Polilínea codificada -> lista plana de enteros lat,lng,lat,lng... en 1e-5 grados
+function ConvertFrom-Polyline([string]$s) {
+  $out = New-Object System.Collections.Generic.List[int]
+  $i = 0; $lat = 0; $lng = 0; $isLat = $true
+  while ($i -lt $s.Length) {
+    $shift = 0; $res = 0
+    do {
+      $b = [int]$s[$i] - 63; $i++
+      $res = $res -bor (($b -band 31) -shl $shift); $shift += 5
+    } while ($b -ge 32)
+    $delta = if ($res -band 1) { -bnot ($res -shr 1) } else { $res -shr 1 }
+    if ($isLat) { $lat += $delta; $out.Add($lat) } else { $lng += $delta; $out.Add($lng) }
+    $isLat = -not $isLat
+  }
+  return ,$out
+}
+function ConvertTo-Polyline($pts) {
+  $sb = New-Object System.Text.StringBuilder
+  $prev = @(0, 0)
+  for ($i = 0; $i -lt $pts.Count; $i++) {
+    $v = $pts[$i] - $prev[$i % 2]; $prev[$i % 2] = $pts[$i]
+    $v = if ($v -lt 0) { -bnot ($v -shl 1) } else { $v -shl 1 }
+    while ($v -ge 32) { [void]$sb.Append([char](($v -band 31) + 95)); $v = $v -shr 5 }
+    [void]$sb.Append([char]($v + 63))
+  }
+  return $sb.ToString()
+}
+
+# Los cuadrados ocultos se centran en vértices de una rejilla fija, no en el punto de salida:
+# si se centrasen en él, el centro del hueco en el mapa delataría el domicilio.
+$latStep = $PrivacyMeters / 1.1132   # en 1e-5 grados
+function Get-LngStep([int]$latIdx) {
+  return $latStep / [Math]::Max(0.01, [Math]::Cos($latIdx * $latStep / 1e5 * [Math]::PI / 180))
+}
+function Get-Vertex([int]$lat, [int]$lng) {
+  $r = [int][Math]::Round($lat / $latStep)
+  return "$r,$([int][Math]::Round($lng / (Get-LngStep $r)))"
+}
+function Test-Hidden([int]$lat, [int]$lng, $zones) {
+  $r0 = [int][Math]::Floor($lat / $latStep)
+  foreach ($r in $r0, ($r0 + 1)) {
+    $c0 = [int][Math]::Floor($lng / (Get-LngStep $r))
+    if ($zones.Contains("$r,$c0") -or $zones.Contains("$r,$($c0 + 1)")) { return $true }
+  }
+  return $false
+}
+
+$decoded = [ordered]@{}
+$ends = @{}
+$starts = @{}
+foreach ($a in $all) {
+  if (-not $a.map -or -not $a.map.summary_polyline) { continue }
+  $pts = ConvertFrom-Polyline $a.map.summary_polyline
+  if ($pts.Count -lt 4) { continue }
+  $id = ([long]$a.id).ToString($inv)
+  if ($PrivacyMeters -gt 0) {
+    $ends[$id] = @((Get-Vertex $pts[0] $pts[1]), (Get-Vertex $pts[$pts.Count - 2] $pts[$pts.Count - 1])) | Select-Object -Unique
+    foreach ($k in $ends[$id]) { $starts[$k] = 1 + $starts[$k] }
+  }
+  # Las actividades privadas cuentan para detectar zonas habituales, pero no se publican
+  if (-not $IncludePrivateRoutes -and ($a.private -or $a.visibility -eq "only_me")) { continue }
+  $decoded[$id] = $pts
+}
+# Salida/llegada en 3 o más actividades = zona habitual (casa, trabajo...): se oculta en todas las rutas
+$common = @($starts.Keys | Where-Object { $starts[$_] -ge 3 })
+
+$routes = [ordered]@{}
+foreach ($id in ($decoded.Keys | Sort-Object { [long]$_ })) {
+  $pts = $decoded[$id]
+  $zones = New-Object System.Collections.Generic.HashSet[string]
+  if ($PrivacyMeters -gt 0) { foreach ($k in $common + @($ends[$id])) { [void]$zones.Add($k) } }
+  $segments = New-Object System.Collections.Generic.List[string]
+  $seg = New-Object System.Collections.Generic.List[int]
+  for ($i = 0; $i -lt $pts.Count; $i += 2) {
+    if ($zones.Count -and (Test-Hidden $pts[$i] $pts[$i + 1] $zones)) {
+      if ($seg.Count -ge 4) { $segments.Add((ConvertTo-Polyline $seg)) }
+      $seg.Clear()
+    } else { $seg.Add($pts[$i]); $seg.Add($pts[$i + 1]) }
+  }
+  if ($seg.Count -ge 4) { $segments.Add((ConvertTo-Polyline $seg)) }
+  if ($segments.Count) { $routes[$id] = $segments.ToArray() }
+}
+$routesPath = Join-Path $PSScriptRoot "routes.json"
+[System.IO.File]::WriteAllText($routesPath, (ConvertTo-Json $routes -Depth 3 -Compress), $utf8NoBom)
+Write-Host "Escrito $routesPath ($($routes.Count) rutas)"
+
+# --- 5. (Opcional) actualizar los HTML del dashboard ---
 if ($UpdateDashboards) {
-  $bytes = [System.IO.File]::ReadAllBytes($outPath)
-  $b64 = [Convert]::ToBase64String($bytes)
-  foreach ($file in @("index.html","graficos.html")) {
-    $htmlPath = Join-Path $PSScriptRoot $file
+  $targets = @(
+    @{ File = "index.html";    Marker = "raw-data-b64"; Data = $outPath },
+    @{ File = "graficos.html"; Marker = "raw-data-b64"; Data = $outPath },
+    @{ File = "graficos.html"; Marker = "routes-b64";   Data = $routesPath }
+  )
+  foreach ($t in $targets) {
+    $htmlPath = Join-Path $PSScriptRoot $t.File
     if (-not (Test-Path $htmlPath)) { Write-Host "Aviso: no encontrado $htmlPath, se omite"; continue }
+    $b64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($t.Data))
     $html = Get-Content -Path $htmlPath -Raw -Encoding UTF8
-    $pattern = '(?<=<script id="raw-data-b64" type="text/plain">)[^<]+(?=</script>)'
-    if ($html -notmatch $pattern) { Write-Host "Aviso: marcador de datos no encontrado en $file"; continue }
+    $pattern = '(?<=<script id="' + $t.Marker + '" type="text/plain">)[^<]+(?=</script>)'
+    if ($html -notmatch $pattern) { Write-Host "Aviso: marcador $($t.Marker) no encontrado en $($t.File)"; continue }
     $newHtml = [regex]::Replace($html, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $b64 })
     [System.IO.File]::WriteAllText($htmlPath, $newHtml, $utf8NoBom)
-    Write-Host "Actualizado $file"
+    Write-Host "Actualizado $($t.File) ($($t.Marker))"
   }
 }
